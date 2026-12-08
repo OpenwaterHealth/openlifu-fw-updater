@@ -30,7 +30,7 @@ if not (PKG / "release" / "release.json").is_file():
 datas += [(str(p), "openlifu_fw_updater/release") for p in release if p.is_file()]
 print("[spec] Bundling the release: " + ", ".join(p.name for p in release))
 
-# --- the console's legacy RAM updater (full_image.py; firmware/PROVENANCE.md) ---
+# --- the console's legacy RAM updater (pre_secure.py; firmware/PROVENANCE.md) ---
 legacy = sorted((PKG / "firmware").glob("*"))
 if not (PKG / "firmware" / "openlifu-console-legacy-updater.bin").is_file():
     raise SystemExit("[spec] src/openlifu_fw_updater/firmware holds no "
