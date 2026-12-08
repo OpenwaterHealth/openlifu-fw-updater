@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from openlifu_fw_updater import pre_secure
 from openlifu_fw_updater import rows as tbl
 from openlifu_fw_updater.release import (
     ReleaseFiles,
@@ -67,13 +68,20 @@ CLINICAL_CONVERSION = (
     "The bootloaders of {boards} are replaced with the clinical bootloader and the boards "
     "are locked (RDP1): the unit becomes a clinical unit. Returning it to research needs "
     "SWD recovery (RMA); this updater cannot undo it.")
+ERASES_CHIP = (
+    "{boards} {verb} rewritten whole (bootloader and application) from this release: the "
+    "chip is erased, and the user configuration is read first, saved next to the log and "
+    "written back.")
+MAY_POWER_CYCLE = (
+    "If the updater asks you to turn the unit off and on again, do it then (the console's "
+    "new bootloader may wait for it); not before.")
 POWER_WARNING = ("DO NOT POWER OFF OR UNPLUG the unit until the updater says it has "
                  "finished.")
 
 GREEN, AMBER, RED, GREY, TEXT = "#34C759", "#FF9F0A", "#FF453A", "#8E8E93", "#F2F2F7"
 
 _COLOUR = {Status.UP_TO_DATE: GREEN, Status.UPDATE: AMBER,
-           Status.REPLACES_BOOTLOADER: AMBER, Status.CONVERT: AMBER,
+           Status.REPLACES_BOOTLOADER: AMBER, Status.ERASES_CHIP: AMBER, Status.CONVERT: AMBER,
            Status.WRITE_DFU: AMBER, Status.OTHER: AMBER, Status.REFUSED: RED}
 
 STYLE = f"""
@@ -165,9 +173,12 @@ class Worker(QObject):
     finished = Signal(bool, str, object)  # ok, message, [rows.Row]
 
     def __init__(self, locate: Callable[[], ReleaseFiles],
-                 interface_factory: Callable[[], object] = open_interface):
+                 interface_factory: Callable[[], object] = open_interface,
+                 backup_dir: Path | None = None):
         super().__init__()
         self._locate = locate
+        #: Where a chip erase (pre_secure.py) saves each board's user configuration.
+        self._backup_dir = backup_dir or Path(tempfile.gettempdir())
         self._factory = interface_factory
         self._workdir: tempfile.TemporaryDirectory | None = None
         self._bundle = None
@@ -263,12 +274,15 @@ class Worker(QObject):
                 # What the operator confirmed is not what is connected now.
                 message = "The unit changed since it was read. Nothing was written. Check again."
             else:
+                plan = pre_secure.take(update, plan, backup_dir=self._backup_dir,
+                                       report=self._report,
+                                       progress_callback=self.progress.emit)
                 result = update.run(plan)
                 for line in result.lines:
                     log.info("read-back: %s", line)
                 ok = result.ok
                 message = "\n".join(line for line in result.lines if line.startswith("[FAIL]"))
-        except ReleaseError as exc:
+        except (ReleaseError, pre_secure.PreSecureError) as exc:
             log.error("update failed: %s", exc)
             message = str(exc)
         except Exception as exc:  # noqa: BLE001 - shown to the operator, logged
@@ -324,7 +338,8 @@ class Window(QWidget):
         self.setFixedWidth(680)
 
         self._thread = QThread(self)
-        self._worker = Worker(locate, interface_factory)
+        self._worker = Worker(locate, interface_factory,
+                              log_path.parent if log_path is not None else None)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.start)
         self.requestCheck.connect(self._worker.check)
@@ -542,8 +557,15 @@ class Window(QWidget):
         key = tbl.row_key_for_report(line)
         if key is not None and not line.endswith(" done"):
             self._set_status_cell(key, "Updating ...", AMBER)
-        if "FAILED" in line or "power-cycling" in line or "turning on 12 V" in line:
+        asks_power_cycle = line.startswith(pre_secure.POWER_CYCLE)
+        # The one time the operator must power the unit off: not while warned not to.
+        self._warning.setVisible(not asks_power_cycle)
+        if (asks_power_cycle or "FAILED" in line or "power-cycling" in line
+                or "turning on 12 V" in line):
             self._say(line, AMBER)
+        elif self._message.text().startswith(pre_secure.POWER_CYCLE):
+            # The unit came back: the power-cycle request must not stay up while it is written.
+            self._say("Updating the unit ...")
         self._bar.setRange(0, 0)
 
     def _on_progress(self, written: int, total: int, label: str):
@@ -584,6 +606,12 @@ class Window(QWidget):
         if replaced:
             parts.append(IRREVERSIBLE_BOOTLOADER.format(
                 boards=", ".join(replaced), they="it" if len(replaced) == 1 else "they"))
+        erased = [r.label.lower() for r in todo if r.status is Status.ERASES_CHIP]
+        if erased:
+            parts.append(ERASES_CHIP.format(boards=", ".join(erased).capitalize(),
+                                            verb="is" if len(erased) == 1 else "are"))
+        if any(r.note == tbl.MAY_POWER_CYCLE for r in todo):
+            parts.append(MAY_POWER_CYCLE)
         parts.append(POWER_WARNING)
         box.setInformativeText("\n\n".join(parts))
         update = box.addButton("Update", QMessageBox.ButtonRole.AcceptRole)

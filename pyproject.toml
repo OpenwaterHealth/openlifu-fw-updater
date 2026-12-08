@@ -10,10 +10,11 @@ readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-# All update logic lives in the SDK (openlifu_sdk.io.LIFUReleaseUpdate); this
-# package only finds the release (embedded at build time, or given on the
-# command line) and runs it. The `crypto` extra verifies the release's
-# signatures on the host.
+# The update logic lives in the SDK (openlifu_sdk.io.LIFUReleaseUpdate); this
+# package finds the release (embedded at build time, or given on the command
+# line) and runs it, after moving the boards the SDK cannot take to the
+# release's bootloader (pre_secure.py). The `crypto` extra verifies the
+# release's signatures on the host.
 dependencies = [
   "openlifu-sdk[crypto] @ git+https://github.com/OpenwaterHealth/openlifu-sdk.git@2.2.0",
 ]
@@ -48,7 +49,8 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # The embedded release (scripts/fetch_release.py); empty in a source checkout.
-openlifu_fw_updater = ["release/*", "assets/*"]
+# firmware/: the console's legacy RAM updater (see firmware/PROVENANCE.md).
+openlifu_fw_updater = ["release/*", "assets/*", "firmware/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

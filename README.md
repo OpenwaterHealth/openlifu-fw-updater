@@ -3,8 +3,9 @@
 Takes a connected Open-LIFU unit (console + transmitter chain) to one diathermy release: the
 console and transmitter firmware, then the presets, then a read-back of everything.
 
-All the update logic is in the SDK, `openlifu_sdk.io.LIFUReleaseUpdate`. This package only
-finds the release and runs it:
+The update logic is in the SDK, `openlifu_sdk.io.LIFUReleaseUpdate`. This package finds the
+release and runs it, and first takes the boards the SDK cannot (see
+[Boards from before the secure bootloader](#boards-from-before-the-secure-bootloader)):
 
 - A **build with an embedded release** installs that release.
 - **`--firmware` / `--presets`** install the given files instead. These are a diathermy
@@ -25,11 +26,14 @@ finds the release and runs it:
    a clinical unit given a research release, or a board whose signer it can't identify is
    refused before anything is written.
 3. **Run.**
-   1. The firmware goes console first, then the transmitter slaves over I²C, then the master
+   1. [Boards from before the secure bootloader](#boards-from-before-the-secure-bootloader)
+      are moved to the release's bootloader first, console then master.
+      The unit is then planned again.
+   2. The firmware goes console first, then the transmitter slaves over I²C, then the master
       over USB. A 1.0.x bootloader is replaced with the bootloader updater on the way.
-   2. The presets that differ are written to every physical module, and transmitter slots
+   3. The presets that differ are written to every physical module, and transmitter slots
       past the released set are emptied.
-   3. If a transmitter update fails, the chain is brought back to its application. That means
+   4. If a transmitter update fails, the chain is brought back to its application. That means
       leaving DFU, and if the master still doesn't answer, power-cycling it through the
       console's 12 V rail.
 4. **Read back** firmware and presets, and compare them with the release.
@@ -39,6 +43,51 @@ A **research** build takes research units to a research release. A **clinical** 
 replaces the research one and locks each board (RDP1), and the clinical presets are written
 through the bootloaders. That conversion comes from the SDK (`action="convert"` and
 `"write-presets-dfu"` plan steps); an SDK without it refuses clinical releases with a message.
+
+## Boards from before the secure bootloader
+
+`pre_secure.py` takes the research boards that the SDK's release update cannot: the SDK gives
+them only the release's bootloader updater, but they need the legacy RAM updater (no release
+carries it) or a production image.
+
+**Console on the legacy bootloader (application 1.2.3 - 1.2.5).** Its application ignores the
+STM32 ROM DFU switch (asked for it, it reboots into the legacy bootloader's DFU; bench,
+2026-12-07), so the bootloader is replaced from that DFU:
+
+1. The legacy RAM updater bundled in `src/openlifu_fw_updater/firmware/` (provenance and
+   SHA-256 in `PROVENANCE.md`, checked before anything is written) replaces the legacy
+   bootloader with the secure bootloader 1.0.2, and the release's **bootloader updater** is
+   written as its first image.
+2. 1.0.2 launches the bootloader updater, which installs the release's bootloader and waits in
+   its DFU. If 1.0.2 waits in DFU instead, the updater asks the operator to turn the unit off
+   and on (the "do not power off" warning is hidden for that moment) and waits up to 10
+   minutes.
+3. The release's application is written in the new bootloader's DFU.
+
+Step 1 writes the bootloader updater, not the application: 1.0.2 refuses any image signed
+below the installed application (anti-rollback), and the release's bootloader updater is
+signed below the release's application. A console given the application there is left on
+1.0.2 for good (see below). The console has no user configuration before 1.2.7.
+
+**STM32 ROM DFU: console with no bootloader (1.1.0 - 1.2.2), transmitter master 2.0.2 - 2.0.7.**
+The release's production image (`openlifu-{console,transmitter}-fw-production.bin`: the
+release's bootloader and application, the application checked to be the release's at its
+slot) through the ROM loader, which erases the chip. The user configuration is read first,
+saved to `user-config-<board>-<time>.json` (next to the log in the window, in the temp folder
+from the command line; the path is reported), and written back and checked once the application
+answers; if it cannot be read, nothing is written. Applications from console 1.3.0 and
+transmitter 2.1.0 on refuse the ROM loader request (it takes unsigned images), so this route
+is for these versions only.
+
+**Refused before anything is written:**
+
+- a legacy transmitter module behind the master (module 1 and up): its I²C route needs the
+  legacy DFU stub, which no release carries;
+- a board on a 1.0.x bootloader whose application is signed above the release's bootloader
+  updater (for example console 1.3.1 on bootloader 1.0.2, which the legacy RAM updater leaves
+  when given the application). That bootloader refuses the updater and, on the console, has no
+  preset page; no USB route is left. Recover it over SWD ([below](#recovery-over-swd)), or
+  release a bootloader updater signed at or above the application.
 
 ## The window: `OpenLIFUUpdater`
 
@@ -65,12 +114,16 @@ One window, one table:
 
 | Device | Installed | This release | Status |
 |---|---|---|---|
-| Console, Transmitter master, Transmitter module N | the version the board reports | the release's firmware tag (`firmware-lock.json`) | Up to date / Update / Update (replaces bootloader) / Convert to clinical (locks the bootloader) / Refused |
+| Console, Transmitter master, Transmitter module N | the version the board reports | the release's firmware tag (`firmware-lock.json`) | Up to date / Update / Update (replaces bootloader) / Update (erases the chip, keeps settings) / Convert to clinical (locks the bootloader) / Refused |
 | Console presets, Transmitter presets (master, module N) | how many of the released packages it holds ("13 of 13") | diathermy commit and context | Up to date / Update (writes 13, clears 1) / Write 13 (through the bootloader) / Refused |
 
 - **Update (replaces bootloader)**: the board runs firmware from before its current bootloader
   (console below 1.3.0, transmitter below 2.1.0), so its 1.0.x bootloader is replaced on the
   way. The confirmation says so; it cannot be undone.
+- **Update (erases the chip, keeps settings)**: the STM32 ROM DFU route
+  ([above](#boards-from-before-the-secure-bootloader)). The confirmation says the chip is
+  erased and the user configuration written back. For a console on the legacy bootloader
+  (shown as "Update (replaces bootloader)") it says the updater may ask for a power-cycle.
 - **Convert to clinical (locks the bootloader)**: the clinical bootloader replaces the research
   one and the board is locked (RDP1). The confirmation says so: going back to research needs
   SWD recovery (RMA).

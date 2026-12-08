@@ -18,7 +18,10 @@ from release_fakes import (  # noqa: E402  # reason: after importorskip
     unit,
 )
 
-from openlifu_fw_updater import gui  # noqa: E402  # reason: after importorskip
+from openlifu_fw_updater import (
+    gui,  # noqa: E402  # reason: after importorskip
+    pre_secure,  # noqa: E402  # reason: after importorskip
+)
 from openlifu_fw_updater.release import ReleaseFiles  # noqa: E402  # reason: after importorskip
 from openlifu_fw_updater.rows import Status  # noqa: E402  # reason: after importorskip
 
@@ -265,3 +268,59 @@ def test_the_command_line(tmp_path):
     assert gui.release_locator(args)().firmware.name == "fw.zip"
     with pytest.raises(SystemExit):
         gui.parse_cli(["--presets", "p.zip"])
+
+
+def test_a_legacy_unit_names_the_erase_and_the_power_cycle_and_ends_up_to_date(
+        qtbot, make_window, release, keys, monkeypatch, tmp_path):
+    hv, tx = unit(keys, release, modules=1, commit=OLD_COMMIT)
+    hv.legacy, tx.legacy = {0: "1.2.5"}, {0: "2.0.7"}
+    fakes = FakeUpdaters(release, hv, tx).install(monkeypatch)
+    monkeypatch.setattr(gui.tempfile, "gettempdir", lambda: str(tmp_path))
+    window = make_window(lambda: FakeInterface(hv, tx))
+    qtbot.waitUntil(lambda: _idle(window) and window._primary.text() == "Update",
+                    timeout=WAIT_MS)
+    status = _status(window)
+    assert status["console"] == "Update (replaces bootloader)"
+    assert status["transmitter master"] == "Update (erases the chip, keeps settings)"
+
+    asked = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: None)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: asked.append(
+        box.informativeText()) or next(b for b in box.buttons() if b.text() == "Update"))
+    window._primary.click()
+    assert "Transmitter master is rewritten whole (bootloader and application)" in asked[0]
+    assert gui.MAY_POWER_CYCLE in asked[0]
+
+    qtbot.waitUntil(lambda: _idle(window) and not window._updating, timeout=WAIT_MS)
+    assert fakes.order == [
+        "console legacy openlifu-console-legacy-updater.bin + "
+        "open-lifu-console-bl-updater-signed.bin",
+        "console app openlifu-console-fw-signed.bin",
+        "master rom openlifu-transmitter-fw-production.bin"]
+    assert window._message.text().startswith("Update finished.")
+    assert tx.configs[0] == {"sn": "bench-0"}
+    assert list(tmp_path.glob("user-config-transmitter-master-*.json"))
+
+
+def test_the_power_cycle_request_hides_the_do_not_power_off_warning(qtbot, make_window, release,
+                                                                    keys):
+    window = make_window(lambda: FakeInterface(*unit(keys, release)))
+    qtbot.waitUntil(lambda: _idle(window) and bool(window._status_cells), timeout=WAIT_MS)
+    window._busy(warning=True)
+    window._on_report(f"{pre_secure.POWER_CYCLE}: the console's bootloader waits in DFU.")
+    assert not window._warning.isVisibleTo(window)
+    assert window._message.text().startswith(pre_secure.POWER_CYCLE)
+    window._on_report("console: bootloader 1.1.0 in DFU; writing the release's application")
+    assert window._warning.isVisibleTo(window)
+    assert window._message.text() == "Updating the unit ..."
+
+
+def test_a_console_left_on_an_old_bootloader_is_refused_in_the_window(qtbot, make_window,
+                                                                      release, keys):
+    hv, tx = unit(keys, release, modules=1)
+    hv.bootloader, hv.preset = "1.0.2", None
+    window = make_window(lambda: FakeInterface(hv, tx))
+    qtbot.waitUntil(lambda: _idle(window) and bool(window._status_cells), timeout=WAIT_MS)
+    assert _status(window)["console"] == "Refused"
+    assert "SWD" in window._message.text()
+    assert window._primary.text() == "Close"
