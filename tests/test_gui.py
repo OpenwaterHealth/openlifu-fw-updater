@@ -312,6 +312,7 @@ def test_the_power_cycle_request_hides_the_do_not_power_off_warning(qtbot, make_
     assert window._message.text().startswith(pre_secure.POWER_CYCLE)
     window._on_report("console: bootloader 1.1.0 in DFU; writing the release's application")
     assert window._warning.isVisibleTo(window)
+    assert window._message.text() == "Updating the unit ..."
 
 
 def test_a_console_left_on_an_old_bootloader_is_refused_in_the_window(qtbot, make_window,

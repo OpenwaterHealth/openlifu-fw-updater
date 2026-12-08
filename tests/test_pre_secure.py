@@ -170,6 +170,12 @@ def test_a_known_bootloader_the_release_can_replace_is_left_to_the_sdk(keys, rel
     assert pre_secure.targets(_plan(release, hv, tx)) == []
 
 
+def test_a_bootloader_with_a_preset_page_is_kept_not_refused(keys, release):
+    hv, tx = unit(keys, release, modules=1)
+    hv.bootloader = "1.1.0-rc.2"    # older than the release's, but not one the SDK must replace
+    assert pre_secure.targets(_plan(release, hv, tx)) == []
+
+
 def test_a_legacy_slave_is_refused_before_anything_is_written(keys, release, tmp_path,
                                                               updaters):
     hv, tx = _legacy_unit(keys, release, modules=2)
@@ -215,9 +221,10 @@ def test_a_configuration_not_written_back_is_reported_with_its_saved_copy(
     tx.write_config = refuse
     code, out = _run(release, hv, tx, tmp_path)
     assert code == 1
-    assert ("transmitter master: the user configuration could not be written back "
-            "(device error)") in out
     saved = list((tmp_path / "backup").glob("user-config-transmitter-master-*.json"))
+    assert ("transmitter master: the user configuration could not be written back "
+            f"(device error); it is saved in {saved[0]}") in out
+    assert f"transmitter master: user configuration saved in {saved[0]}" in out
     assert json.loads(saved[0].read_text()) == {"sn": "bench-0"}
 
 
@@ -231,6 +238,21 @@ def test_a_production_image_without_the_release_application_is_refused(
     assert code == 1
     assert "does not carry the release's transmitter application" in out
     assert fakes.order == []
+
+
+def test_a_production_image_with_the_application_off_its_slot_is_refused(
+        keys, release, tmp_path, updaters):
+    from release_fakes import BOOTLOADER_REGION
+
+    hv, tx = _legacy_unit(keys, release)
+    fakes = updaters(release, hv, tx)
+    app = release.apps["transmitter"].path
+    image = app.with_name(app.name.replace("-signed", "-production"))
+    image.write_bytes(BOOTLOADER_REGION + bytes([0xFF]) * 2048 + app.read_bytes())  # 2 KiB late
+    code, out = _run(release, hv, tx, tmp_path)
+    assert code == 1
+    assert "does not carry the release's transmitter application (no 'SFU1'" in out
+    assert fakes.order == [] and hv.log == []
 
 
 def test_a_legacy_updater_that_is_not_the_recorded_file_is_refused(keys, release, tmp_path,

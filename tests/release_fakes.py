@@ -48,7 +48,7 @@ def _sums(folder):
 
 
 #: A stand-in bootloader region ahead of the application in a production image.
-BOOTLOADER_REGION = bytes([0xB0]) * 256
+BOOTLOADER_REGION = bytes([0xB0]) * 0x10000     # the app slot is at 0x10000
 
 
 def app_image(keys, board, domain, version, body=b"app"):

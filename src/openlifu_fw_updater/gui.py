@@ -563,6 +563,9 @@ class Window(QWidget):
         if (asks_power_cycle or "FAILED" in line or "power-cycling" in line
                 or "turning on 12 V" in line):
             self._say(line, AMBER)
+        elif self._message.text().startswith(pre_secure.POWER_CYCLE):
+            # The unit came back: the power-cycle request must not stay up while it is written.
+            self._say("Updating the unit ...")
         self._bar.setRange(0, 0)
 
     def _on_progress(self, written: int, total: int, label: str):

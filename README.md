@@ -71,9 +71,10 @@ signed below the release's application. A console given the application there is
 
 **STM32 ROM DFU: console with no bootloader (1.1.0 - 1.2.2), transmitter master 2.0.2 - 2.0.7.**
 The release's production image (`openlifu-{console,transmitter}-fw-production.bin`: the
-release's bootloader and application, which the updater checks the image carries) through the
-ROM loader, which erases the chip. The user configuration is read first, saved next to the log
-(`user-config-<board>-<time>.json`), and written back and checked once the application
+release's bootloader and application, the application checked to be the release's at its
+slot) through the ROM loader, which erases the chip. The user configuration is read first,
+saved to `user-config-<board>-<time>.json` (next to the log in the window, in the temp folder
+from the command line; the path is reported), and written back and checked once the application
 answers; if it cannot be read, nothing is written. Applications from console 1.3.0 and
 transmitter 2.1.0 on refuse the ROM loader request (it takes unsigned images), so this route
 is for these versions only.

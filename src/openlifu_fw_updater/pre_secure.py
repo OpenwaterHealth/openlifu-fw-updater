@@ -28,10 +28,10 @@ it) or a production image. Two routes:
 - **STM32 ROM DFU** (console with no bootloader, 1.1.0 - 1.2.2; transmitter
   master 2.0.2 - 2.0.7): the release's production image (its bootloader and
   application) through the ROM loader, which erases the chip. The user
-  configuration is read first, saved next to the log, and written back once
-  the application answers. Applications from 1.3.0 / 2.1.0 on refuse the ROM
-  loader request (it takes unsigned images), so this route is for these
-  versions only.
+  configuration is read first, saved to a file named in the report, and
+  written back once the application answers. Applications from 1.3.0 /
+  2.1.0 on refuse the ROM loader request (it takes unsigned images), so this
+  route is for these versions only.
 
 Refused before anything is written:
 
@@ -117,14 +117,15 @@ def _dfu_kind(board: Any) -> str | None:
 
 
 def _bootloader_kept(board: Any, bundle: Any) -> bool:
-    """True if *board* reports a release bootloader older than the release's
-    and the release's bootloader updater is signed below its application,
-    so the SDK keeps the old bootloader."""
+    """True if *board* reports a bootloader the SDK must replace (1.0.x: on
+    the console, no preset page) and the release's bootloader updater is
+    signed below its application, so that bootloader would be kept. A newer
+    bootloader that is merely older than the release's is kept and works."""
     from openlifu_sdk.io.LIFUFirmwareUpdate import bootloader_needs_migration
     from openlifu_sdk.io.LIFUReleaseUpdate import is_release_bootloader, updater_runs_on
 
     return (is_release_bootloader(board.bootloader)
-            and bootloader_needs_migration(board.bootloader, bundle.bootloaders.get(board.board))
+            and bootloader_needs_migration(board.bootloader)
             and not updater_runs_on(board, bundle.updaters[board.board]))
 
 
@@ -174,17 +175,26 @@ def refusal(found: list[Target]) -> str | None:
 def production_image(bundle: Any, board: str) -> Path:
     """The release's production image for *board*: next to the signed
     application in the release's firmware folder (its sum checked when the
-    release was loaded), and carrying that exact application.
+    release was loaded), with exactly that application in the board's slot
+    (the SDK's ``split_*_flash_image``, which the ROM route also uses).
 
     Raises:
-        PreSecureError: The release has no production image, or it does not
-            carry the release's application.
+        PreSecureError: The release has no production image, or its slot does
+            not hold the release's application.
     """
+    from openlifu_sdk.io.LIFUDFU import split_console_flash_image, split_transmitter_flash_image
+
     app = bundle.apps[board].path
     image = app.with_name(app.name.replace("-signed.bin", "-production.bin"))
     if image == app or not image.is_file():
         raise PreSecureError(f"the release has no {board} production image ({image.name})")
-    if app.read_bytes() not in image.read_bytes():
+    split = split_console_flash_image if board == "console" else split_transmitter_flash_image
+    try:
+        _, slot = split(image.read_bytes())
+    except ValueError as e:
+        raise PreSecureError(f"{image.name} does not carry the release's {board} application "
+                             f"({e})") from e
+    if slot != app.read_bytes():
         raise PreSecureError(f"{image.name} does not carry the release's {board} application")
     return image
 
@@ -315,10 +325,11 @@ def _has_config(board: Any) -> bool:
     return version is not None and version >= CONSOLE_CONFIG_FROM
 
 
-def _save_config(device: Any, board: Any, backup_dir: Path) -> Any:
-    """Read *board*'s user configuration and write it to *backup_dir*; None
-    for a console without the command. A failed read stops the update: the
-    chip erase would lose a configuration nobody saved."""
+def _save_config(device: Any, board: Any, backup_dir: Path) -> tuple[Any, Path] | None:
+    """Read *board*'s user configuration and write it to *backup_dir*; the
+    configuration and the file, or None for a console without the command. A
+    failed read stops the update: the chip erase would lose a configuration
+    nobody saved."""
     if not _has_config(board):
         return None
     try:
@@ -330,10 +341,10 @@ def _save_config(device: Any, board: Any, backup_dir: Path) -> Any:
     path = backup_dir / (f"user-config-{board.name.replace(' ', '-')}-"
                          f"{datetime.now():%Y%m%d_%H%M%S}.json")
     path.write_text(json.dumps(config.json_data, indent=2) + "\n", encoding="utf-8")
-    return config
+    return config, path
 
 
-def _restore_config(device: Any, board: Any, config: Any) -> None:
+def _restore_config(device: Any, board: Any, config: Any, saved: Path) -> None:
     from openlifu_sdk.io.LIFUUserConfig import LifuUserConfig
 
     try:
@@ -341,10 +352,10 @@ def _restore_config(device: Any, board: Any, config: Any) -> None:
         back = device.read_config(module=board.module)
     except Exception as e:  # noqa: BLE001 - reported with the board's name
         raise PreSecureError(f"{board.name}: the user configuration could not be written back "
-                             f"({e}); the saved copy is next to the log") from e
+                             f"({e}); it is saved in {saved}") from e
     if back.json_data != config.json_data:
         raise PreSecureError(f"{board.name}: the user configuration read back differs from "
-                             "the one saved; the saved copy is next to the log")
+                             f"the one saved in {saved}")
 
 
 def run(bundle: Any, hv: Any, tx: Any, found: list[Target], *, backup_dir: Path,
@@ -368,9 +379,9 @@ def run(bundle: Any, hv: Any, tx: Any, found: list[Target], *, backup_dir: Path,
         board = target.board
         console = board.board == "console"
         device = hv if console else tx
-        config = _save_config(device, board, backup_dir)
+        saved = _save_config(device, board, backup_dir)
         report(f"{board.name}: user configuration "
-               f"{'saved' if config is not None else 'not supported by ' + board.version}")
+               + (f"saved in {saved[1]}" if saved else f"not supported by {board.version}"))
         if target.route == LEGACY_CONSOLE:
             _legacy_console(bundle, hv, report, progress_callback)
         else:
@@ -381,8 +392,8 @@ def run(bundle: Any, hv: Any, tx: Any, found: list[Target], *, backup_dir: Path,
             report("transmitter: no answer after the console update; turning on 12 V")
             hv.turn_12v_on()
             _wait_app(tx, "transmitter")
-        if config is not None:
-            _restore_config(device, board, config)
+        if saved:
+            _restore_config(device, board, *saved)
             report(f"{board.name}: user configuration written back")
 
 
