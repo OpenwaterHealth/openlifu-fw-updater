@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
+from openlifu_fw_updater import pre_secure
 from openlifu_fw_updater.release import (
     ReleaseFiles,
     check_domain,
@@ -48,18 +51,76 @@ def release_files(args: argparse.Namespace) -> ReleaseFiles:
     return find_release(embedded_release_dir())
 
 
+def _confirm(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def run(bundle, *, plan_only: bool, yes: bool, hv=None, tx=None,
+        out: Callable[[str], None] = print, confirm: Callable[[str], bool] = _confirm,
+        backup_dir: Path | None = None) -> int:
+    """The SDK's command-line flow (``LIFUReleaseUpdate.run_cli``), with the
+    boards the SDK cannot take written with the release's full image first
+    (see :mod:`openlifu_fw_updater.pre_secure`)."""
+    from openlifu_sdk.io.exceptions import LIFUError
+    from openlifu_sdk.io.LIFUReleaseUpdate import ReleaseError, ReleaseUpdate, connect
+
+    for line in bundle.describe():
+        out(line)
+    if hv is None or tx is None:
+        hv, tx = connect()
+    update = ReleaseUpdate(bundle, hv, tx, report=out)
+    plan = update.plan()
+    found = pre_secure.targets(plan)
+    out("Plan:")
+    for line in plan.describe():
+        out(f"  {line}")
+    for target in found:
+        if target.route != pre_secure.REFUSE:
+            out(f"  {target.board.name}: {target.reason}")
+    why = pre_secure.refusal(found)
+    if plan.refusals or why:
+        if why:
+            out(f"  {why}")
+        out("REFUSED: nothing will be written.")
+        return 2
+    if not plan.work and not found:
+        out("The unit already runs this release.")
+        return 0
+    if plan_only:
+        return 0
+    steps = len(plan.work) + len(found)
+    if not yes and not confirm(f"Apply {steps} step(s)?"):
+        out("Aborted.")
+        return 1
+    try:
+        plan = pre_secure.take(update, plan, report=out,
+                               backup_dir=backup_dir or Path(tempfile.gettempdir()))
+        result = update.run(plan)
+    except (ReleaseError, pre_secure.PreSecureError, LIFUError) as e:
+        out(f"UPDATE FAILED: {e}")
+        return 1
+    out("Read-back:")
+    for line in result.lines:
+        out(f"  {line}")
+    out("ALL OK" if result.ok else "READ-BACK MISMATCH")
+    return 0 if result.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     logging.basicConfig(level=args.log_level, format="%(levelname)s %(name)s: %(message)s")
     # Imported here so --help works without the SDK's hardware stack.
-    from openlifu_sdk.io.LIFUReleaseUpdate import ReleaseBundle, ReleaseError, run_cli
+    from openlifu_sdk.io.LIFUReleaseUpdate import ReleaseBundle, ReleaseError
 
     try:
         files = release_files(args)
         bundle = ReleaseBundle.load(files.firmware, files.presets)
         check_domain(files, bundle.domain)
         print(f"Release {files.tag} ({bundle.domain})")
-        return run_cli(bundle, plan_only=args.plan, yes=args.yes)
+        return run(bundle, plan_only=args.plan, yes=args.yes)
     except (FileNotFoundError, ReleaseError, ValueError) as e:
         print(f"ERROR: {e}")
         return 2

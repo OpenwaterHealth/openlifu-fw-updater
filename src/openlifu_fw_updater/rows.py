@@ -19,6 +19,10 @@ from typing import Any
 #: way to the release. That cannot be undone.
 BOOTLOADER_REPLACED_BELOW = {"console": (1, 3, 0), "transmitter": (2, 1, 0)}
 
+#: The note on the row of a console on the legacy bootloader: the updater
+#: may ask the operator to power-cycle the unit on the way (pre_secure.py).
+MAY_POWER_CYCLE = "may ask for a power-cycle"
+
 #: The firmware-lock.json entry that names each board's release tag.
 LOCK_KEYS = {"console": "console-fw", "transmitter": "transmitter-fw"}
 
@@ -30,6 +34,9 @@ class Status(Enum):
     UP_TO_DATE = "Up to date"
     UPDATE = "Update"
     REPLACES_BOOTLOADER = "Update (replaces bootloader)"
+    #: The release's production image (bootloader + application) written
+    #: through ROM DFU, the user configuration kept (see pre_secure).
+    ERASES_CHIP = "Update (erases the chip, keeps settings)"
     #: A research board taken to a clinical release: the clinical bootloader
     #: replaces the research one and locks the board (RDP1).
     CONVERT = "Convert to clinical (locks the bootloader)"
@@ -45,8 +52,9 @@ class Status(Enum):
 
 
 #: Statuses that write to the unit.
-PENDING = frozenset({Status.UPDATE, Status.REPLACES_BOOTLOADER, Status.CONVERT,
-                     Status.UPDATE_BOOTLOADER, Status.WRITE_DFU, Status.OTHER})
+PENDING = frozenset({Status.UPDATE, Status.REPLACES_BOOTLOADER, Status.ERASES_CHIP,
+                     Status.CONVERT, Status.UPDATE_BOOTLOADER, Status.WRITE_DFU,
+                     Status.OTHER})
 
 #: Preset step actions that write a package (the second through the bootloader).
 _PRESET_WRITES = frozenset({"write-presets", "write-presets-dfu"})
@@ -105,7 +113,10 @@ def presets_release(presets: Any) -> str:
 
 def plan_rows(plan: Any) -> list[Row]:
     """Every row of the table for an SDK ``ReleasePlan``."""
-    rows = [_firmware_row(step, plan.bundle) for step in plan.firmware]
+    from openlifu_fw_updater import pre_secure
+
+    found = {t.board.name: t for t in pre_secure.targets(plan)}
+    rows = [_firmware_row(step, plan.bundle, found.get(step.target)) for step in plan.firmware]
     if plan.bundle.presets is not None:
         rows += _preset_rows(plan.presets, plan.bundle.presets, len(plan.boards) - 1)
     return rows
@@ -122,9 +133,20 @@ def _firmware_status(step: Any) -> Status:
     return Status.REPLACES_BOOTLOADER if replaces_bootloader(step.board) else Status.UPDATE
 
 
-def _firmware_row(step: Any, bundle: Any) -> Row:
+def _firmware_row(step: Any, bundle: Any, target: Any = None) -> Row:
+    """*target*: the board's pre_secure.Target, if the SDK's update cannot
+    take it."""
+    from openlifu_fw_updater import pre_secure
+
     board = step.board
     status = _firmware_status(step)
+    if target is not None:
+        status, note = {pre_secure.LEGACY_CONSOLE: (Status.REPLACES_BOOTLOADER, MAY_POWER_CYCLE),
+                        pre_secure.ROM: (Status.ERASES_CHIP, ""),
+                        pre_secure.REFUSE: (Status.REFUSED, "")}[target.route]
+        return Row(key=board.name, label=board.name.capitalize(), installed=board.version,
+                   release=firmware_tag(bundle, board.board), status=status, note=note,
+                   refusal=target.reason if status is Status.REFUSED else "")
     if board is None:       # not a step the SDK makes today: show it, do not guess
         return Row(key=step.target, label=str(step.target).capitalize(), installed="-",
                    release="-", status=status, note=str(step.action),

@@ -2,12 +2,15 @@
 """A release signed with throwaway keys the SDK is made to trust, and a fake
 unit (console + transmitter chain) that keeps firmware headers and preset
 slots. Copied from openlifu-sdk unit-test/test_release_update.py, which a
-package cannot import; keep the two in step."""
+package cannot import; keep the two in step. Added here: production images,
+boards from before the signature check (``legacy``), user configurations
+that a full reflash erases, and the full-reflash route of the updaters."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 from openlifu_sdk.io import LIFUCrypto
 from openlifu_sdk.io import LIFUPresetPackage as pp
@@ -44,6 +47,10 @@ def _sums(folder):
     (folder / "SHA256SUMS").write_text("\n".join(lines) + "\n")
 
 
+#: A stand-in bootloader region ahead of the application in a production image.
+BOOTLOADER_REGION = bytes([0xB0]) * 256
+
+
 def app_image(keys, board, domain, version, body=b"app"):
     return LIFUCrypto.sign_firmware_bytes(body * 64, keys[board, domain], version)
 
@@ -55,8 +62,9 @@ def make_firmware(root, keys, domain="research", *, tx=("2.1.0", b"tx-rc8"),
             ("console", "openlifu-console-fw", console),
             ("transmitter", "openlifu-transmitter-fw", tx)):
         (fw / folder).mkdir(parents=True)
-        (fw / folder / f"{folder}-signed.bin").write_bytes(
-            app_image(keys, board, domain, version, body))
+        app = app_image(keys, board, domain, version, body)
+        (fw / folder / f"{folder}-signed.bin").write_bytes(app)
+        (fw / folder / f"{folder}-production.bin").write_bytes(BOOTLOADER_REGION + app)
     for board, folder, version, bl in (
             ("console", "open-lifu-console-bl-updater", "1.2.31", "1.1.0-rc.3"),
             ("transmitter", "open-lifu-transmitter-bl-updater", "2.0.31", "1.1.0-rc.2")):
@@ -101,14 +109,23 @@ class FakeBoard:
         self.images = list(images)
         self.domains = [domain] * len(self.images)
         self.connected = True
+        #: Each module's user configuration (JSON); {} after a full reflash.
+        self.configs = [{"sn": f"bench-{m}"} for m in range(len(self.images))]
+        #: {module: version} for firmware from before the signature check:
+        #: it reports a version, but no domain and no header.
+        self.legacy = {}
 
     def get_version(self, module=0):
+        if module in self.legacy:
+            return self.legacy[module]
         return LIFUCrypto.FirmwareHeader.from_bytes(self.images[module]).fw_version_str
 
     def firmware_domain(self, module=0):
-        return FirmwareDomain(self.domains[module])
+        return FirmwareDomain("error" if module in self.legacy else self.domains[module])
 
     def firmware_header(self, module=0):
+        if module in self.legacy:
+            return None
         return LIFUCrypto.FirmwareHeader.from_bytes(self.images[module])
 
     #: The bootloader version the application reports (OW_CMD_BL_VERSION);
@@ -120,8 +137,12 @@ class FakeBoard:
 
     def read_config(self, module=0):
         """The board's user configuration (the SDK's release update compares
-        it before and after); unchanged by any fake update."""
-        return _Config(b"OWCF\x01{\"sn\": \"bench\"}")
+        it before and after); erased only by a full reflash."""
+        return _Config(dict(self.configs[module]))
+
+    def write_config(self, config, module=0):
+        self.configs[module] = dict(config.json_data)
+        return self.read_config(module)
 
     def is_connected(self):
         return self.connected
@@ -131,11 +152,11 @@ class FakeBoard:
 
 
 class _Config:
-    def __init__(self, raw):
-        self.raw = raw
+    def __init__(self, json_data):
+        self.json_data = json_data
 
     def to_wire_bytes(self):
-        return self.raw
+        return b"OWCF\x01" + json.dumps(self.json_data, sort_keys=True).encode()
 
 
 class FakeHv(FakeBoard):
@@ -207,20 +228,69 @@ def unit(keys, release, *, tx_version="2.1.0", tx_body=b"tx-rc8", modules=2, com
     return hv, tx
 
 
+def rom_reflash(board, image):
+    """What the ROM loader leaves: the production image's application and
+    the release's bootloader, the user configuration erased."""
+    board.images[0] = image[len(BOOTLOADER_REGION):]
+    board.legacy.pop(0, None)
+    board.bootloader = "1.1.0"
+    board.configs[0] = {}
+
+
 class FakeUpdaters:
     """Stands in for LIFUFirmwareUpdate / LIFUTransmitterFirmwareUpdate:
-    records the order, installs the release image on the fake board."""
+    records the order, installs the release image on the fake board.
+
+    The routes of pre_secure.py are recorded as:
+
+    - ``"<board> rom <image>"``: an update given ``production_image`` (the
+      ROM loader: see :func:`rom_reflash`);
+    - ``"console legacy <updater> + <image>"``: a console update given
+      ``updater_bin``. The legacy RAM updater puts in bootloader 1.0.2 and
+      *image* is written over it; *image* being the release's bootloader
+      updater, the release's bootloader comes up in DFU
+      (``dfu_bootloader``) with the console's application gone;
+    - ``"console app <image>"``: a console update without the HV controller
+      (the console found in its bootloader's DFU).
+    """
 
     def __init__(self, release, hv, tx):
         self.order = []
+        #: What the console's bootloader DFU reports (None: not in DFU).
+        self.dfu_bootloader = None
         rel = self
         rel_app = {b: i.path.read_bytes() for b, i in release.apps.items()}
+        bl_updater = release.updaters["console"].path
+
+        def rom(name, board, production_image):
+            image = Path(production_image)
+            rel.order.append(f"{name} rom {image.name}")
+            rom_reflash(board, image.read_bytes())
+            return type("R", (), {"summary": f"{name} reflashed"})()
 
         class Console:
             def __init__(self, hv=None, **_):
-                pass
+                self.in_dfu = hv is None
 
-            def update(self, progress_callback=None, **_):
+            def update(self, progress_callback=None, production_image=None, updater_bin=None,
+                       signed_app=None, **_):
+                if production_image:
+                    return rom("console", hv, production_image)
+                if updater_bin:
+                    rel.order.append(f"console legacy {Path(updater_bin).name} + "
+                                     f"{Path(signed_app).name}")
+                    hv.legacy.pop(0, None)
+                    hv.connected = False
+                    if Path(signed_app) == bl_updater:
+                        rel.dfu_bootloader = release.bootloaders["console"]
+                    else:
+                        hv.images[0], rel.dfu_bootloader = rel_app["console"], "1.0.2"
+                    return type("R", (), {"summary": "legacy bootloader replaced"})()
+                if self.in_dfu:
+                    rel.order.append(f"console app {Path(signed_app).name}")
+                    hv.images[0], hv.bootloader = rel_app["console"], rel.dfu_bootloader
+                    hv.connected, rel.dfu_bootloader = True, None
+                    return type("R", (), {"summary": "console app written"})()
                 rel.order.append("console")
                 if progress_callback:
                     progress_callback(512, 1024, "USB DFU write")
@@ -236,12 +306,27 @@ class FakeUpdaters:
                 tx.images[module] = rel_app["transmitter"]
                 return type("R", (), {"summary": f"module {module} updated"})()
 
-            def update(self, **_):
+            def update(self, production_image=None, **_):
+                if production_image:
+                    return rom("master", tx, production_image)
                 rel.order.append("master")
                 tx.images[0] = rel_app["transmitter"]
                 return type("R", (), {"summary": "master updated"})()
 
         self.Console, self.Transmitter = Console, Transmitter
+
+    def install(self, monkeypatch):
+        """Put these in place of the SDK's updaters and of pre_secure's DFU
+        bootloader read; returns self."""
+        from openlifu_sdk.io import LIFUFirmwareUpdate
+
+        from openlifu_fw_updater import pre_secure
+
+        monkeypatch.setattr(LIFUFirmwareUpdate, "LIFUFirmwareUpdate", self.Console)
+        monkeypatch.setattr(LIFUFirmwareUpdate, "LIFUTransmitterFirmwareUpdate", self.Transmitter)
+        monkeypatch.setattr(pre_secure, "dfu_bootloader_version",
+                            lambda timeout_s: self.dfu_bootloader)
+        return self
 
 
 class FakeInterface:

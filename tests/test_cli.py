@@ -77,7 +77,7 @@ def test_files_on_the_command_line_replace_the_embedded_release(monkeypatch, tmp
     monkeypatch.setattr(ru.ReleaseBundle, "load",
                         classmethod(lambda cls, fw, presets: seen.update(fw=fw, presets=presets)
                                     or bundle))
-    monkeypatch.setattr(ru, "run_cli", lambda bundle, plan_only, yes: seen.update(
+    monkeypatch.setattr(cli, "run", lambda bundle, plan_only, yes: seen.update(
         bundle=bundle, plan_only=plan_only, yes=yes) or 0)
     assert cli.main(["--firmware", str(tmp_path / "fw.zip"), "--presets",
                      str(tmp_path / "p.zip"), "--plan"]) == 0
